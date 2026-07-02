@@ -1,0 +1,13 @@
+# Secrets — NEVER commit your real API key
+.env
+
+# Virtual environment — recreated per-machine by install.sh
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Runtime output
+server.log
+transcripts/
