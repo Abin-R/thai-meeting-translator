@@ -1,51 +1,93 @@
 """
 Real-time Thai -> English meeting transcription & translation.
 
-Option A (this file): the SIMPLE, RELIABLE prototype.
+LOCAL edition: runs entirely on this machine with faster-whisper.
+- No internet, no OpenAI API key, no per-meeting cost.
 - Captures the microphone with sounddevice.
 - Splits speech into natural sentences (waits for you to pause).
-- Sends each sentence to the OpenAI API: transcribe Thai, then translate to English.
-- Streams the English (and the Thai original) to a live web page.
+- Each sentence gets ONE Whisper pass that translates the Thai audio to English.
+- Streams the English to a live web page.
 - Appends every line to a timestamped transcript file under transcripts/.
+
+Uses the NVIDIA GPU automatically when one is present (big speed-up), and
+falls back to the CPU otherwise.
 
 Run:   python app.py
 Open:  http://localhost:8000
 """
 
 import asyncio
-import io
+import os
 import queue
+import re
+import sys
 import threading
-import wave
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
+
+def _enable_cuda_dlls():
+    """Windows: let CTranslate2 find the pip-installed cuBLAS/cuDNN DLLs.
+
+    On Windows these ship inside the `nvidia-*` pip packages but are not on
+    PATH, so CUDA silently fails to load. Must run BEFORE faster_whisper
+    is imported. Harmless no-op on Linux/macOS.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import site
+        roots = list(site.getsitepackages()) + [site.getusersitepackages()]
+        for root in roots:
+            nvidia = os.path.join(root, "nvidia")
+            if not os.path.isdir(nvidia):
+                continue
+            for dirpath, _dirs, _files in os.walk(nvidia):
+                if os.path.basename(dirpath) == "bin":
+                    try:
+                        os.add_dll_directory(dirpath)
+                    except OSError:
+                        pass
+    except Exception as e:                     # never block startup over this
+        print("CUDA DLL setup skipped:", e)
+
+
+_enable_cuda_dlls()
+
 import numpy as np
 import sounddevice as sd
-from dotenv import load_dotenv
+from faster_whisper import WhisperModel
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, FileResponse
-from openai import OpenAI
 import uvicorn
 
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
-load_dotenv()                              # reads OPENAI_API_KEY from .env
-client = OpenAI()                          # uses OPENAI_API_KEY from environment
-
 SAMPLE_RATE = 16000
 HOST = "127.0.0.1"
 PORT = 8000
 
-TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe"  # faster speech-to-text (Thai)
-TRANSLATE_MODEL = "gpt-4o-mini"              # translation Thai -> English
+# Which Whisper model to use. The right choice depends entirely on the hardware,
+# so we pick automatically at startup (see load_model below).
+#
+# On an NVIDIA GPU, "large-v3" is both the most accurate AND fast enough to keep
+# up with live speech (~0.3-0.5s per sentence).
+#
+# On CPU it is far too slow to keep up — measured on an i5-1155G7, large-v3 needs
+# ~5.7s to translate 4s of speech, so it falls further behind every sentence.
+# "small" (~1.5s) comfortably keeps pace, so that is the CPU fallback.
+MODEL_SIZE_GPU = "large-v3"     # used when an NVIDIA GPU is available
+MODEL_SIZE_CPU = "small"        # used on CPU-only machines ("medium" = slower but better)
+
+CPU_THREADS = 4                 # measured: 8 threads was SLOWER than 4 (hyperthread contention)
 
 # --- speech segmentation (when is a "sentence" finished?) ---
 BLOCK_SECONDS = 0.2                        # mic callback granularity
 SILENCE_THRESHOLD = 0.01                   # RMS below this = silence
-SILENCE_HOLD = 0.5                         # seconds of silence that ends a sentence
+SILENCE_HOLD = 0.9                         # seconds of silence that ends a sentence
+                                           # (higher = fewer mid-sentence cut-offs)
 MIN_UTT_SECONDS = 0.6                      # ignore blips shorter than this
 MAX_UTT_SECONDS = 25                       # force-cut very long monologues
 
@@ -86,16 +128,25 @@ def audio_callback(indata, frames, time_info, status):
     audio_queue.put(indata.copy())
 
 
-def wav_bytes(audio_float32):
-    """Pack a float32 mono buffer into an in-memory 16-bit WAV for the API."""
-    pcm = (np.clip(np.squeeze(audio_float32), -1, 1) * 32767).astype(np.int16)
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(SAMPLE_RATE)
-        wf.writeframes(pcm.tobytes())
-    return buf.getvalue()
+# Whisper invents these on silence/noise — drop them outright (lowercased).
+HALLUCINATION_BLOCKLIST = {
+    "thank you", "thank you.", "thanks for watching", "thanks for watching!",
+    "thank you for watching", "thank you for watching.", "please subscribe",
+    "please subscribe to my channel.", "subscribe", "bye", "bye.", "you",
+    "okay", "ok", ".", "..", "...", "บ๊ายบาย", "ขอบคุณค่ะ", "ขอบคุณครับ",
+}
+
+
+def collapse_repeats(text):
+    """Remove looped words/sentences that Whisper sometimes emits."""
+    text = re.sub(r"\b(\w+)( \1\b)+", r"\1", text, flags=re.IGNORECASE)
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    out = []
+    for p in parts:
+        key = p.strip().lower()
+        if key and (not out or out[-1].strip().lower() != key):
+            out.append(p.strip())
+    return " ".join(out).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -144,9 +195,51 @@ def capture_loop():
 
 
 # ---------------------------------------------------------------------------
-# Thread 2: send each sentence to OpenAI (transcribe Thai -> translate English)
+# Thread 2: run each sentence through local Whisper
 # ---------------------------------------------------------------------------
-def openai_loop():
+_model = None                              # loaded once at startup
+
+
+def load_model():
+    """Load the best model this machine can actually keep up with.
+
+    Tries the NVIDIA GPU first (large-v3, real-time). If there is no GPU — or the
+    CUDA libraries are missing — falls back to a CPU-sized model rather than
+    crashing, so the app always starts.
+
+    Returns (model, description) for logging.
+    """
+    attempts = [
+        ("cuda", "float16", MODEL_SIZE_GPU),
+        ("cpu", "int8", MODEL_SIZE_CPU),
+    ]
+    last_error = None
+    for device, compute_type, size in attempts:
+        try:
+            print(f"Trying {size} on {device} ({compute_type})…")
+            model = WhisperModel(
+                size, device=device, compute_type=compute_type, cpu_threads=CPU_THREADS
+            )
+            return model, f"{size} on {device.upper()}"
+        except Exception as e:
+            last_error = e
+            if device == "cuda":
+                print("No usable NVIDIA GPU — falling back to CPU.")
+                print(f"   (reason: {e})")
+    raise RuntimeError(f"Could not load any Whisper model: {last_error}")
+
+
+def whisper_loop():
+    global _model
+    broadcast({"type": "status", "text": "Loading Whisper…"})
+    print("(First run downloads the model from Hugging Face — no progress bar,")
+    print(" it is NOT frozen. Later runs load from cache.)")
+    _model, desc = load_model()
+    print(f"Model loaded: {desc}. Listening for Thai speech…\n")
+    if desc.endswith("CPU"):
+        print("NOTE: running on CPU. For real-time large-v3, use a machine with an NVIDIA GPU.")
+    broadcast({"type": "status", "text": "Listening… speak Thai"})
+
     while not _stop.is_set():
         try:
             audio = utterance_queue.get(timeout=0.5)
@@ -155,53 +248,54 @@ def openai_loop():
 
         broadcast({"type": "status", "text": "Translating…"})
         try:
-            thai = transcribe_thai(audio)
-            # Only translate real Thai. This drops silence/noise hallucinations
-            # like ".", "Hi.", "Sure." that otherwise make the model chatbot.
-            if not has_thai(thai):
-                broadcast({"type": "status", "text": "Listening… speak Thai"})
-                continue
-            english = translate_to_english(thai)
+            audio = np.squeeze(audio)
+            # English-only: one Whisper pass translates the Thai audio straight
+            # to English. (No separate Thai pass — that's what made it ~2x slower.)
+            english = run_whisper(audio, task="translate")
         except Exception as e:
-            print("OpenAI error:", e)
-            broadcast({"type": "status", "text": f"API error: {e}"})
+            print("Whisper error:", e)
+            broadcast({"type": "status", "text": f"Whisper error: {e}"})
+            continue
+
+        # Empty means it was silence/noise (blocklist filtered it) — skip it.
+        if not english:
+            broadcast({"type": "status", "text": "Listening… speak Thai"})
             continue
 
         stamp = datetime.now().strftime("%H:%M:%S")
-        broadcast({"type": "line", "time": stamp, "thai": thai, "english": english})
-        save_line(stamp, thai, english)
+        broadcast({"type": "line", "time": stamp, "thai": "", "english": english})
+        save_line(stamp, "", english)
         broadcast({"type": "status", "text": "Listening… speak Thai"})
 
 
-def has_thai(text):
-    """True if the text contains at least one Thai character."""
-    return any("฀" <= c <= "๿" for c in text)
+def run_whisper(audio, *, task):
+    """One Whisper pass over Thai audio.
 
-
-def transcribe_thai(audio):
-    resp = client.audio.transcriptions.create(
-        model=TRANSCRIBE_MODEL,
-        file=("utterance.wav", wav_bytes(audio)),
+    task="transcribe" -> Thai text; task="translate" -> English text.
+    Shares the hallucination filtering used by the older local prototype.
+    """
+    segments, _ = _model.transcribe(
+        audio,
         language="th",
-    )
-    return resp.text.strip()
-
-
-def translate_to_english(thai):
-    resp = client.chat.completions.create(
-        model=TRANSLATE_MODEL,
+        task=task,
+        beam_size=1,                         # greedy: much faster on CPU, tiny quality cost
+        vad_filter=False,                    # our RMS mic-gate already removed silence;
+                                             # a second VAD here was eating quiet words
+        condition_on_previous_text=False,
+        no_speech_threshold=0.6,
+        compression_ratio_threshold=2.4,
+        repetition_penalty=1.3,
+        no_repeat_ngram_size=3,
         temperature=0,
-        messages=[
-            {"role": "system", "content": (
-                "You are a translation engine, not an assistant. Translate the Thai "
-                "text the user sends into clear, natural English. Output ONLY the "
-                "English translation — never answer, explain, or ask questions. If "
-                "the text is empty or not meaningful Thai, output nothing at all."
-            )},
-            {"role": "user", "content": thai},
-        ],
     )
-    return resp.choices[0].message.content.strip()
+    out = []
+    for s in segments:
+        t = s.text.strip()
+        # Keep every real segment now — only drop known silence/noise hallucinations.
+        if not t or t.lower() in HALLUCINATION_BLOCKLIST:
+            continue
+        out.append(t)
+    return collapse_repeats(" ".join(out).strip())
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +316,9 @@ def save_line(stamp, thai, english):
         return
     with open(transcript_path, "a", encoding="utf-8") as f:
         f.write(f"[{stamp}] EN: {english}\n")
-        f.write(f"[{stamp}] TH: {thai}\n\n")
+        if thai:                             # only in Thai+English mode
+            f.write(f"[{stamp}] TH: {thai}\n")
+        f.write("\n")
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +330,7 @@ async def lifespan(app: FastAPI):
     main_loop = asyncio.get_running_loop()
     start_transcript()
     threading.Thread(target=capture_loop, daemon=True).start()
-    threading.Thread(target=openai_loop, daemon=True).start()
+    threading.Thread(target=whisper_loop, daemon=True).start()
     yield
     _stop.set()
 

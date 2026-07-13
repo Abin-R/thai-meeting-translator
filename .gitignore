@@ -11,3 +11,6 @@ __pycache__/
 # Runtime output
 server.log
 transcripts/
+
+# Local backup of the old OpenAI version (recoverable from git history)
+app.py.openai-backup

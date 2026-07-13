@@ -1,8 +1,24 @@
 # Meeting Translator — Thai → English (live)
 
 Listens to a meeting through the microphone, transcribes Thai and translates it to
-English using the OpenAI API, shows live English captions in a browser, and saves a
-timestamped transcript to `transcripts/`.
+English using **local Whisper (faster-whisper)** — runs entirely on this machine, no
+internet and no API key needed, no per-meeting cost. Shows live English captions in a
+browser, and saves a timestamped transcript to `transcripts/`.
+
+**The app picks its model automatically based on the hardware** (top of `app.py`):
+
+| Machine | Model used | Speed per sentence | Keeps up with live speech? |
+|---|---|---|---|
+| NVIDIA GPU (e.g. GTX 1660 Ti) | `large-v3` (`MODEL_SIZE_GPU`) | ~0.3–0.5s | ✅ yes — best accuracy AND real-time |
+| CPU only | `small` (`MODEL_SIZE_CPU`) | ~1.5s | ✅ yes, but lower accuracy |
+
+Why not `large-v3` on CPU? Measured on an i5-1155G7 it takes **5.7s to translate 4s
+of speech** — slower than people talk, so it falls further behind every sentence.
+`medium` (~3.9s) only just keeps pace. Hence `small` as the CPU fallback. **An NVIDIA
+GPU removes the trade-off entirely**, which is why the GPU laptop is the right home
+for this.
+
+Models download once to the local cache and are reused offline afterwards.
 
 ---
 
@@ -10,9 +26,8 @@ timestamped transcript to `transcripts/`.
 
 ```
 meeting_translator/
-├── app.py              # backend: mic capture + OpenAI + web server + transcript saving
+├── app.py              # backend: mic capture + local Whisper + web server + transcript saving
 ├── requirements.txt    # Python dependencies
-├── .env.example        # copy to .env and add your OPENAI_API_KEY
 ├── static/
 │   └── index.html      # live caption web page
 ├── transcripts/        # saved meeting transcripts (.txt) appear here
@@ -37,11 +52,10 @@ source venv/bin/activate
 
 # 4) Install Python dependencies
 pip install -r requirements.txt
-
-# 5) Add your OpenAI key
-cp .env.example .env
-nano .env          # paste your real key, save (Ctrl+O, Enter, Ctrl+X)
 ```
+
+No API key or `.env` is needed — everything runs locally. The first run downloads the
+Whisper model once (a few hundred MB); after that it works fully offline.
 
 ## 2. Run
 
@@ -68,7 +82,7 @@ Stop with **Ctrl+C**.
 | `MIC ERROR: ... Invalid input device` / no audio | List devices: `python -c "import sounddevice as sd; print(sd.query_devices())"`. Set the right one at the top of `app.py` with `sd.default.device = <index>`. |
 | Captions never appear, status stays "Listening" | Mic too quiet or wrong device. Lower `SILENCE_THRESHOLD` in `app.py` (e.g. `0.006`), or pick the correct input device as above. |
 | Status shows text on silence / background noise | Raise `SILENCE_THRESHOLD` (e.g. `0.02`). |
-| `openai.AuthenticationError` | Your `OPENAI_API_KEY` in `.env` is missing or wrong. |
+| Captions appear slowly | CPU is busy — set `MODEL_SIZE = "small"` at the top of `app.py` for faster (slightly less accurate) results. |
 | Permission denied for microphone | Ensure your user can access audio; on a fresh machine log out/in after install. Test with `arecord -d 3 test.wav && aplay test.wav`. |
 
 Quick mic test outside the app:
@@ -80,19 +94,40 @@ aplay test.wav                   # play it back
 
 ---
 
-## 4. Windows (later)
+## 4. Windows (the laptop with the NVIDIA GPU)
 
-The code is the same; only setup differs:
+This is the recommended machine — an NVIDIA GPU makes `large-v3` run in real time.
 
-1. Install Python 3 from python.org (tick "Add to PATH").
-2. `python -m venv venv` then `venv\Scripts\activate`.
-3. `pip install -r requirements.txt` — on Windows, `sounddevice` ships PortAudio
-   built in, so **no separate PortAudio install is needed**.
-4. Set the key: `copy .env.example .env` then edit `.env` in Notepad.
-5. Run: `python app.py`.
-6. If the mic isn't found, list devices with
-   `python -c "import sounddevice as sd; print(sd.query_devices())"` and set
-   `sd.default.device`.
+**Setup (once):**
+
+1. Install Python 3 from [python.org](https://www.python.org/downloads/) —
+   **tick "Add Python to PATH"** during the install.
+2. Make sure the NVIDIA driver is reasonably recent
+   ([nvidia.com/drivers](https://www.nvidia.com/Download/index.aspx)) — CUDA 12
+   needs driver 525 or newer.
+3. Copy this whole folder to the laptop.
+4. Double-click **`install_windows.bat`**.
+
+No PortAudio install is needed — on Windows `sounddevice` bundles it.
+
+**Every meeting after that:** double-click **`Start Meeting Translator.bat`**.
+It starts the app and opens the captions page by itself. Closing the black
+window stops it.
+
+The first start downloads the `large-v3` model (~3 GB, needs internet, once
+only). Every meeting after that runs fully offline.
+
+**Check the GPU is actually being used:** the black window prints one of these
+on startup —
+
+```
+Model loaded: large-v3 on CUDA     <-- GPU. Fast (~0.3-0.5s per sentence).
+Model loaded: small on CPU         <-- GPU NOT in use. Re-run install_windows.bat.
+```
+
+If the mic isn't found, list devices with
+`venv\Scripts\python.exe -c "import sounddevice as sd; print(sd.query_devices())"`
+and set `sd.default.device` at the top of `app.py`.
 
 ---
 

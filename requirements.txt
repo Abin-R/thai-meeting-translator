@@ -2,5 +2,4 @@ fastapi
 uvicorn[standard]
 sounddevice
 numpy
-openai
-python-dotenv
+faster-whisper
