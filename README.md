@@ -223,3 +223,4 @@ Option A.
 
 Recommendation: **ship Option A first**; switch to Option B only if you need truly live
 captions.
+# thai-meeting-translator
